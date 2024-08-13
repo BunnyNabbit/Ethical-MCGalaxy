@@ -624,7 +624,7 @@ namespace MCGalaxy.Commands.World {
             } else if (cmd == "LIST") {
                 p.Message("To see a list of zones in a level, use &T/zonelist");
                 UseCommand(p, "ZoneList", name);
-            } else if (cmd == "BLACKLIST") {
+            } else if (cmd == "DISALLOW") {
                 p.Message("To see who is disallowed from visiting, use &T/mapinfo");
             } else {
                 p.Message("&T  /{0} zone &Hwas used for managing permissions in your map.", commandShortcut);
