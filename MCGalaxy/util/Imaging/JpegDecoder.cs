@@ -39,17 +39,17 @@ namespace MCGalaxy.Util.Imaging
                 || MatchesSignature(data, exifSig);
         }
         
-        public override SimpleBitmap Decode(byte[] src) {
+        public override Bitmap2D Decode(byte[] src) {
             SetBuffer(src);
-            SimpleBitmap bmp = new SimpleBitmap();
+            Bitmap2D bmp = new Bitmap2D();
             
-            ComputeIDCTFactors();
             ReadMarkers(src, bmp);
             return bmp;
         }
         
         
-        const ushort MARKER_FRAME_BEG = 0xFFC0;
+        const ushort MARKER_FRAME_BSL = 0xFFC0; // baseline
+        const ushort MARKER_FRAME_PRG = 0xFFC2; // progressive
         const ushort MARKER_TBL_HUFF  = 0xFFC4;
         const ushort MARKER_RST_MRKR0 = 0xFFD0;
         const ushort MARKER_RST_MRKR7 = 0xFFD7;
@@ -62,7 +62,7 @@ namespace MCGalaxy.Util.Imaging
         const ushort MARKER_APP15     = 0xFFEF;
         const ushort MARKER_COMMENT   = 0xFFFE;
         
-        void ReadMarkers(byte[] src, SimpleBitmap bmp) {
+        void ReadMarkers(byte[] src, Bitmap2D bmp) {
             for (;;)
             {
                 int offset    = AdvanceOffset(2);
@@ -80,8 +80,10 @@ namespace MCGalaxy.Util.Imaging
                     ReadHuffmanTable(src);
                 } else if (marker == MARKER_TBL_QUANT) {
                     ReadQuantisationTables(src);
-                } else if (marker == MARKER_FRAME_BEG) {
+                } else if (marker == MARKER_FRAME_BSL) {
                     ReadFrameStart(src, bmp);
+                } else if (marker == MARKER_FRAME_PRG) {
+                    Fail("Progressive JPEGs unsupported");
                 } else if (marker == MARKER_SCAN_BEG) {
                     ReadScanStart(src);
                     DecodeMCUs(src, bmp);
@@ -216,7 +218,7 @@ namespace MCGalaxy.Util.Imaging
             return HUFF_MAX_BITS + total;
         }
         
-        void ReadFrameStart(byte[] src, SimpleBitmap bmp) {
+        void ReadFrameStart(byte[] src, Bitmap2D bmp) {
             int offset = AdvanceOffset(2);
             int length = MemUtils.ReadU16_BE(src, offset);
             // length *includes* 2 bytes of length
@@ -252,8 +254,13 @@ namespace MCGalaxy.Util.Imaging
             // In most JPEG images there is chroma sub-sampling
             for (int i = 0; i < numComps; i++)
             {
-                comps[i].BlocksPerMcuX = comps[i].SamplingHor;
-                comps[i].BlocksPerMcuY = comps[i].SamplingVer;
+                JpegComponent comp = comps[i];
+                comp.BlocksPerMcuX = comp.SamplingHor;
+                comp.BlocksPerMcuY = comp.SamplingVer;
+                
+                comp.SamplesPerBlockX = (byte)(lowestHor / comp.BlocksPerMcuX);
+                comp.SamplesPerBlockY = (byte)(lowestVer / comp.BlocksPerMcuY);
+                comp.OutputBlock = GetBlockOutputFunction(comp);
             }
         }
         
@@ -303,24 +310,20 @@ namespace MCGalaxy.Util.Imaging
         const int BLOCK_SAMPLES = 8;
         const int BLOCK_SIZE    = 8 * 8;
         
-        struct YCbCr { public float Y, Cb, Cr; };
-        
-        void DecodeMCUs(byte[] src, SimpleBitmap bmp) {
+        void DecodeMCUs(byte[] src, Bitmap2D bmp) {
             int mcu_w  = lowestHor * BLOCK_SAMPLES;
             int mcu_h  = lowestVer * BLOCK_SAMPLES;
             int mcus_x = Utils.CeilDiv(bmp.Width,  mcu_w);
             int mcus_y = Utils.CeilDiv(bmp.Height, mcu_h);
             
             JpegComponent[] comps = this.comps;
-            int[] block = new int[BLOCK_SIZE];
+            int* block    = stackalloc int[BLOCK_SIZE + 32];
             float* output = stackalloc float[BLOCK_SIZE];
+            // NOTE: block has extra data at end, in case of invalid huffman code
+            //  resulting in 'num zeroes' going past limit of 64
+            // Although there can be at most 15 extra zeroes, add 32 padding to be safe
             
             YCbCr[] colors = new YCbCr[mcu_w * mcu_h];
-            for (int i = 0; i < colors.Length; i++)
-            {
-                colors[i].Cr = 128;
-                colors[i].Cb = 128;
-            }
             
             for (int mcuY = 0; mcuY < mcus_y; mcuY++)
                 for (int mcuX = 0; mcuX < mcus_x; mcuX++)
@@ -345,26 +348,8 @@ namespace MCGalaxy.Util.Imaging
                         DecodeBlock(comp, src, block);
                         IDCT(block, output);
                         
-                        int samplesX = lowestHor / comp.SamplingHor;
-                        int samplesY = lowestVer / comp.SamplingVer;
-                        
-                        for (int y = 0; y < BLOCK_SAMPLES; y++)
-                            for (int x = 0; x < BLOCK_SAMPLES; x++)
-                        {
-                            float sample = output[y * BLOCK_SAMPLES + x];
-                            
-                            for (int py = 0; py < samplesY; py++)
-                                for (int px = 0; px < samplesX; px++)
-                            {
-                                int YY = (by * BLOCK_SAMPLES + y) * samplesY + py;
-                                int XX = (bx * BLOCK_SAMPLES + x) * samplesX + px;
-                                int idx = YY * mcu_w + XX;
-                                
-                                if (i == 0)      colors[idx].Y  = sample;
-                                else if (i == 1) colors[idx].Cb = sample;
-                                else if (i == 2) colors[idx].Cr = sample;
-                            }
-                        }
+                        comp.OutputBlock(comp, colors, mcu_w, i, output,
+                                         bx * BLOCK_SAMPLES, by * BLOCK_SAMPLES);
                     }
                 }
                 
@@ -379,28 +364,36 @@ namespace MCGalaxy.Util.Imaging
                     int globalY = baseY + YY;
                     
                     if (globalX < bmp.Width && globalY < bmp.Height) {
-                        float y  = colors[j].Y;
+                        // Following standard code assumes JPEG DCT output is level shifted
+                        //   float r =  1.40200f * (cr - 128) + y;
+                        //   float g = -0.34414f * (cb - 128) - 0.71414f * (cr - 128) + y;
+                        //   float b =  1.77200f * (cb - 128) + y;
+                        // Use a slightly different algorithm to avoid level shifting
+                        
+                        float y  = colors[j].Y + 128.0f;
                         float cr = colors[j].Cr;
                         float cb = colors[j].Cb;
                         
-                        float r =  1.40200f * (cr - 128) + y;
-                        float g = -0.34414f * (cb - 128) - 0.71414f * (cr - 128) + y;
-                        float b =  1.77200f * (cb - 128) + y;
+                        float r =  1.40200f * cr + y;
+                        float g = -0.34414f * cb - 0.71414f * cr + y;
+                        float b =  1.77200f * cb + y;
                         
                         Pixel p = new Pixel(ByteClamp(r), ByteClamp(g), ByteClamp(b), 255);
-                        bmp.pixels[globalY * bmp.Width + globalX] = p;
+                        bmp.Pixels[globalY * bmp.Width + globalX] = p;
                     }
                 }
             }
         }
         
-        static byte ByteClamp(float v) {
-            if (v < 0) return 0;
-            if (v > 255) return 255;
-            return (byte)v;
+        static byte ByteClamp(float value) {
+            int n = (int)value;
+            
+            if (n <   0) return   0;
+            if (n > 255) return 255;
+            return (byte)n;
         }
         
-        void DecodeBlock(JpegComponent comp, byte[] src, int[] block) {
+        void DecodeBlock(JpegComponent comp, byte[] src, int* block) {
             // DC value is relative to DC value from prior block
             var table    = dc_huff_tables[comp.DCHuffTable];
             int dc_code  = ReadHuffman(table, src);
@@ -410,7 +403,7 @@ namespace MCGalaxy.Util.Imaging
             comp.PredDCValue = dc_value;
             
             byte[] dequant = quant_tables[comp.QuantTable];
-            for (int j = 0; j < block.Length; j++) block[j] = 0;
+            for (int j = 0; j < BLOCK_SIZE; j++) block[j] = 0;
             block[0] = dc_value * dequant[0];
             
             // 63 AC values
@@ -437,52 +430,93 @@ namespace MCGalaxy.Util.Imaging
                 }
             } while (idx < 64);
         }
+
+        const float A1 = 0.98078528040f; // cos(1pi/16)
+        const float A2 = 0.92387953251f; // cos(2pi/16)
+        const float A3 = 0.83146961230f; // cos(3pi/16)
+        const float A4 = 0.70710678118f; // cos(4pi/16)
+        const float A5 = 0.55557023302f; // cos(5pi/16)
+        const float A6 = 0.38268343236f; // cos(6pi/16)
+        const float A7 = 0.19509032201f; // cos(7pi/16)
         
-        float[] idct_factors;
-        void ComputeIDCTFactors() {
-            float[] factors = new float[64];
-            
-            for (int xy = 0; xy < 8; xy++)
-            {
-                for (int uv = 0; uv < 8; uv++)
-                {
-                    float cuv   = uv == 0 ? 0.70710678f : 1.0f;
-                    float cosuv = (float)Math.Cos((2 * xy + 1) * uv * Math.PI / 16.0);
-                    
-                    factors[(xy * 8) + uv] = cuv * cosuv;
-                }
-            }
-            idct_factors = factors;
-        }
+        const float C1 = 0.98078528040f / 4.0f; // cos(1pi/16)
+        const float C2 = 0.92387953251f / 4.0f; // cos(2pi/16)
+        const float C3 = 0.83146961230f / 4.0f; // cos(3pi/16)
+        const float C4 = 0.70710678118f / 4.0f; // cos(4pi/16)
+        const float C5 = 0.55557023302f / 4.0f; // cos(5pi/16)
+        const float C6 = 0.38268343236f / 4.0f; // cos(6pi/16)
+        const float C7 = 0.19509032201f / 4.0f; // cos(7pi/16)
         
-        void IDCT(int[] block, float* output) {
-            float[] factors = idct_factors;
-            float* tmp = stackalloc float[BLOCK_SAMPLES * BLOCK_SAMPLES];
+        const int DCT_SIZE = 8;
+        static void IDCT(int* block, float* output) {
+            float* tmp = stackalloc float[DCT_SIZE * DCT_SIZE];
             
-            for (int col = 0; col < BLOCK_SAMPLES; col++)
+            for (int col = 0; col < DCT_SIZE; col++)
             {
-                for (int y = 0; y < BLOCK_SAMPLES; y++)
-                {
-                    float sum = 0.0f;
-                    for (int v = 0; v < BLOCK_SAMPLES; v++)
-                    {
-                        sum += block[v * 8 + col] * factors[(y * 8) + v];
-                    }
-                    tmp[y * 8 + col] = sum;
-                }
+                float B0 = block[0 * DCT_SIZE + col], B1 = block[1 * DCT_SIZE + col];
+                float B2 = block[2 * DCT_SIZE + col], B3 = block[3 * DCT_SIZE + col];
+                float B4 = block[4 * DCT_SIZE + col], B5 = block[5 * DCT_SIZE + col];
+                float B6 = block[6 * DCT_SIZE + col], B7 = block[7 * DCT_SIZE + col];
+                
+                /* Phase 1 */ float a4 = A4 * B0;
+                /* Phase 5 */ float e4 = A4 * B4;
+                /* Phase 3 */ float c2 = A2 * B2, c6 = A6 * B2;
+                /* Phase 7 */ float g2 = A2 * B6, g6 = A6 * B6;
+                /* Phase 2 */ float b1 = A1 * B1, b3 = A3 * B1, b5 = A5 * B1, b7 = A7 * B1;
+                /* Phase 4 */ float d1 = A1 * B3, d3 = A3 * B3, d5 = A5 * B3, d7 = A7 * B3;
+                /* Phase 6 */ float f1 = A1 * B5, f3 = A3 * B5, f5 = A5 * B5, f7 = A7 * B5;
+                /* Phase 8 */ float h1 = A1 * B7, h3 = A3 * B7, h5 = A5 * B7, h7 = A7 * B7;
+
+                /* Phase 1+5 */ float w1 = a4 + e4, w2 = a4 - e4;
+                /* Phase 3+7 */ float x1 = c2 + g6, x2 = c6 - g2;
+                /* Phase 2+6 */ float y1 = b1 + d3, y2 = b3 - d7, y3 = b5 - d1, y4 = b7 - d5;
+                /* Phase 4+8 */ float z1 = f5 + h7, z2 = f1 + h5, z3 = f7 + h3, z4 = f3 - h1;
+                
+                /* Phase 1+3+5+7 */ float u1 = w1 + x1, u2 = w2 + x2, u3 = w2 - x2, u4 = w1 - x1;
+                /* Phase 2+6+4+8 */ float v1 = y1 + z1, v2 = y2 - z2, v3 = y3 + z3, v4 = y4 + z4;
+
+                tmp[0 * DCT_SIZE + col] = u1 + v1;
+                tmp[1 * DCT_SIZE + col] = u2 + v2;
+                tmp[2 * DCT_SIZE + col] = u3 + v3;
+                tmp[3 * DCT_SIZE + col] = u4 + v4;
+                tmp[4 * DCT_SIZE + col] = u4 - v4;
+                tmp[5 * DCT_SIZE + col] = u3 - v3;
+                tmp[6 * DCT_SIZE + col] = u2 - v2;
+                tmp[7 * DCT_SIZE + col] = u1 - v1;
             }
             
-            for (int row = 0; row < BLOCK_SAMPLES; row++)
+            for (int row = 0; row < DCT_SIZE; row++)
             {
-                for (int x = 0; x < BLOCK_SAMPLES; x++)
-                {
-                    float sum = 0.0f;
-                    for (int u = 0; u < BLOCK_SAMPLES; u++)
-                    {
-                        sum += tmp[row * 8 + u] * factors[(x * 8) + u];
-                    }
-                    output[row * 8 + x] = (sum / 4.0f) + 128.0f; // undo level shift at end
-                }
+                float B0 = tmp[row * DCT_SIZE + 0], B1 = tmp[row * DCT_SIZE + 1];
+                float B2 = tmp[row * DCT_SIZE + 2], B3 = tmp[row * DCT_SIZE + 3];
+                float B4 = tmp[row * DCT_SIZE + 4], B5 = tmp[row * DCT_SIZE + 5];
+                float B6 = tmp[row * DCT_SIZE + 6], B7 = tmp[row * DCT_SIZE + 7];
+                
+                /* Phase 1 */ float a4 = C4 * B0;
+                /* Phase 5 */ float e4 = C4 * B4;
+                /* Phase 3 */ float c2 = C2 * B2, c6 = C6 * B2;
+                /* Phase 7 */ float g2 = C2 * B6, g6 = C6 * B6;
+                /* Phase 2 */ float b1 = C1 * B1, b3 = C3 * B1, b5 = C5 * B1, b7 = C7 * B1;
+                /* Phase 4 */ float d1 = C1 * B3, d3 = C3 * B3, d5 = C5 * B3, d7 = C7 * B3;
+                /* Phase 6 */ float f1 = C1 * B5, f3 = C3 * B5, f5 = C5 * B5, f7 = C7 * B5;
+                /* Phase 8 */ float h1 = C1 * B7, h3 = C3 * B7, h5 = C5 * B7, h7 = C7 * B7;
+
+                /* Phase 1+5 */ float w1 = a4 + e4, w2 = a4 - e4;
+                /* Phase 3+7 */ float x1 = c2 + g6, x2 = c6 - g2;
+                /* Phase 2+6 */ float y1 = b1 + d3, y2 = b3 - d7, y3 = b5 - d1, y4 = b7 - d5;
+                /* Phase 4+8 */ float z1 = f5 + h7, z2 = f1 + h5, z3 = f7 + h3, z4 = f3 - h1;
+                
+                /* Phase 1+3+5+7 */ float u1 = w1 + x1, u2 = w2 + x2, u3 = w2 - x2, u4 = w1 - x1;
+                /* Phase 2+6+4+8 */ float v1 = y1 + z1, v2 = y2 - z2, v3 = y3 + z3, v4 = y4 + z4;
+
+                output[row * DCT_SIZE + 0] = u1 + v1;
+                output[row * DCT_SIZE + 1] = u2 + v2;
+                output[row * DCT_SIZE + 2] = u3 + v3;
+                output[row * DCT_SIZE + 3] = u4 + v4;
+                output[row * DCT_SIZE + 4] = u4 - v4;
+                output[row * DCT_SIZE + 5] = u3 - v3;
+                output[row * DCT_SIZE + 6] = u2 - v2;
+                output[row * DCT_SIZE + 7] = u1 - v1;
             }
         }
         
@@ -548,7 +582,7 @@ namespace MCGalaxy.Util.Imaging
                 return (byte)packed;
             }
             
-            ConsumeBits(HUFF_FAST_BITS); 
+            ConsumeBits(HUFF_FAST_BITS);
             for (int i = HUFF_FAST_BITS; i < HUFF_MAX_BITS; i++)
             {
                 codeword <<= 1;
@@ -580,21 +614,141 @@ namespace MCGalaxy.Util.Imaging
             }
             return value;
         }
+        
+        
+        static JpegBlockOutput GetBlockOutputFunction(JpegComponent comp) {
+            if (comp.SamplesPerBlockX == 1 && comp.SamplesPerBlockY == 1) {
+                if (comp.ID == 1) return  Y_1x1Output;
+                if (comp.ID == 2) return Cb_1x1Output;
+                if (comp.ID == 3) return Cr_1x1Output;
+            }
+            
+            if (comp.SamplesPerBlockX == 2 && comp.SamplesPerBlockY == 2) {
+                if (comp.ID == 2) return Cb_2x2Output;
+                if (comp.ID == 3) return Cr_2x2Output;
+            }
+            return Generic_BlockOutput;
+        }
+        
+        static void Generic_BlockOutput(JpegComponent comp, YCbCr[] colors, int mcu_w,
+                                        int i, float* output, int baseX, int baseY) {
+            int samplesX = comp.SamplesPerBlockX;
+            int samplesY = comp.SamplesPerBlockY;
+            
+            for (int y = 0; y < BLOCK_SAMPLES; y++)
+                for (int x = 0; x < BLOCK_SAMPLES; x++)
+            {
+                float sample = output[y * BLOCK_SAMPLES + x];
+                
+                for (int py = 0; py < samplesY; py++)
+                    for (int px = 0; px < samplesX; px++)
+                {
+                    int YY  = (baseY + y) * samplesY + py;
+                    int XX  = (baseX + x) * samplesX + px;
+                    int idx = YY * mcu_w + XX;
+                    
+                    if (i == 0)      colors[idx].Y  = sample;
+                    else if (i == 1) colors[idx].Cb = sample;
+                    else if (i == 2) colors[idx].Cr = sample;
+                }
+            }
+        }
+        
+        
+        static void Y_1x1Output(JpegComponent comp, YCbCr[] colors, int mcu_w,
+                                int i, float* output, int baseX, int baseY) {
+            for (int y = 0, src = 0; y < BLOCK_SAMPLES; y++)
+            {
+                int dst = (baseY + y) * mcu_w + (baseX + 0);
+                
+                for (int x = 0; x < BLOCK_SAMPLES; x++)
+                {
+                    colors[dst++].Y = output[src++];
+                }
+            }
+        }
+        static void Cb_1x1Output(JpegComponent comp, YCbCr[] colors, int mcu_w,
+                                int i, float* output, int baseX, int baseY) {
+            for (int y = 0, src = 0; y < BLOCK_SAMPLES; y++)
+            {
+                int dst = (baseY + y) * mcu_w + (baseX + 0);
+                
+                for (int x = 0; x < BLOCK_SAMPLES; x++)
+                {
+                    colors[dst++].Cb = output[src++];
+                }
+            }
+        }
+        
+        static void Cr_1x1Output(JpegComponent comp, YCbCr[] colors, int mcu_w,
+                                int i, float* output, int baseX, int baseY) {
+            for (int y = 0, src = 0; y < BLOCK_SAMPLES; y++)
+            {
+                int dst = (baseY + y) * mcu_w + (baseX + 0);
+                
+                for (int x = 0; x < BLOCK_SAMPLES; x++)
+                {
+                    colors[dst++].Cr = output[src++];
+                }
+            }
+        }
+        
+        
+        static void Cb_2x2Output(JpegComponent comp, YCbCr[] colors, int mcu_w,
+                                 int i, float* output, int baseX, int baseY) {
+            for (int y = 0, src = 0; y < BLOCK_SAMPLES; y++)
+            {
+                int dst = ((baseY + y) * 2) * mcu_w + (baseX + 0) * 2;
+                for (int x = 0; x < BLOCK_SAMPLES; x++, dst += 2)
+                {
+                    float sample = output[src++];
+                    colors[dst         + 0].Cb = sample; // X + 0, Y + 0
+                    colors[dst         + 1].Cb = sample; // X + 1, Y + 0
+                    colors[dst + mcu_w + 0].Cb = sample; // X + 0, Y + 1
+                    colors[dst + mcu_w + 1].Cb = sample; // X + 1, Y + 1
+                }
+            }
+        }
+        
+        static void Cr_2x2Output(JpegComponent comp, YCbCr[] colors, int mcu_w,
+                                 int i, float* output, int baseX, int baseY) {
+            for (int y = 0, src = 0; y < BLOCK_SAMPLES; y++)
+            {
+                int dst = ((baseY + y) * 2) * mcu_w + (baseX + 0) * 2;
+                for (int x = 0; x < BLOCK_SAMPLES; x++, dst += 2)
+                {
+                    float sample = output[src++];
+                    colors[dst         + 0].Cr = sample; // X + 0, Y + 0
+                    colors[dst         + 1].Cr = sample; // X + 1, Y + 0
+                    colors[dst + mcu_w + 0].Cr = sample; // X + 0, Y + 1
+                    colors[dst + mcu_w + 1].Cr = sample; // X + 1, Y + 1
+                }
+            }
+        }
     }
+    
+    struct YCbCr { public float Y, Cb, Cr; };
+    
+    unsafe delegate void JpegBlockOutput(JpegComponent comp, YCbCr[] colors, int mcu_w,
+                                         int i, float* output, int baseX, int baseY);
     
     class JpegComponent
     {
         public byte ID;
         public byte QuantTable;
-        
-        public byte SamplingHor;
-        public byte SamplingVer;
-        public byte BlocksPerMcuX;
-        public byte BlocksPerMcuY;
-        
         public byte ACHuffTable;
         public byte DCHuffTable;
         public int  PredDCValue;
+        
+        public byte BlocksPerMcuX;
+        public byte BlocksPerMcuY;
+        public byte SamplesPerBlockX;
+        public byte SamplesPerBlockY;
+        
+        public byte SamplingHor;
+        public byte SamplingVer;
+        
+        public JpegBlockOutput OutputBlock;
     }
     
     class HuffmanTable

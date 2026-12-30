@@ -79,7 +79,7 @@ namespace MCGalaxy
             const string alphabet = Player.USERNAME_ALPHABET + "+"; // compatibility with ClassiCubeAccountPlus
             return IsValidName(p, name, type, alphabet);
         }
-        
+
         public static bool ValidPlayerName(Player p, string name) {
             string alphabet = Player.USERNAME_ALPHABET + "+"; // compatibility with ClassiCubeAccountPlus
             
@@ -92,6 +92,7 @@ namespace MCGalaxy
         
         public static bool IsValidName(Player p, string name, string type, string alphabet) {
             if (name.Length > 0 && name.ContainsAllIn(alphabet)) return true;
+            
             p.Message("\"{0}\" is not a valid {1} name.", name, type);
             return false;
         }

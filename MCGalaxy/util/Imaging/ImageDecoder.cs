@@ -22,20 +22,10 @@ using MCGalaxy.Util;
 
 namespace MCGalaxy.Util.Imaging
 {
-    public sealed class SimpleBitmap //: IBitmap2D
-    {
-        public int Width, Height;
-        public Pixel[] pixels;
-        
-        public void AllocatePixels() {
-            pixels = new Pixel[Width * Height];
-        }
-    }
-    
     public abstract class ImageDecoder
     {
         protected byte[] buf_data;
-        protected int buf_offset, buf_length;       
+        protected int buf_offset, buf_length;
         
         /// <summary> Attempts to advance next read offset by 'amount', then returns current read offset </summary>
         protected int AdvanceOffset(int amount) {
@@ -71,11 +61,11 @@ namespace MCGalaxy.Util.Imaging
         }
         
         
-        public static SimpleBitmap DecodeFrom(byte[] src) {
+        public static Bitmap2D DecodeFrom(byte[] src) {
             ImageDecoder decoder = DetectFrom(src);
             if (decoder != null) return decoder.Decode(src);
             
-            throw new InvalidDataException("Unsupported or invalid image format");
+            throw new UnknownImageFormatException();
         }
         
         static ImageDecoder DetectFrom(byte[] src) {
@@ -86,6 +76,8 @@ namespace MCGalaxy.Util.Imaging
             return null;
         }
         
-        public abstract SimpleBitmap Decode(byte[] src);
+        public abstract Bitmap2D Decode(byte[] src);
     }
+    
+    public sealed class UnknownImageFormatException : Exception { }
 }

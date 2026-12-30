@@ -59,7 +59,6 @@
     </Reference>
     <Reference Include="System" />
     <Reference Include="System.Data" />
-    <Reference Include="System.Drawing" />
   </ItemGroup>
   <ItemGroup>
     <Compile Include="Blocks\Behaviour\BlockBehaviour.cs" />
@@ -71,6 +70,7 @@
     <Compile Include="Blocks\Block.cs" />
     <Compile Include="Blocks\Block.ID.cs" />
     <Compile Include="Blocks\BlockDefinitions.cs" />
+    <Compile Include="Blocks\BlockNames.cs" />
     <Compile Include="Blocks\BlockOptions.cs" />
     <Compile Include="Blocks\BlockProperties.cs" />
     <Compile Include="Blocks\DefaultSet.cs" />
@@ -363,6 +363,7 @@
     <Compile Include="Database\IDatabaseBackend.cs" />
     <Compile Include="Database\Backends\MySQL.cs" />
     <Compile Include="Database\PlayerData.cs" />
+    <Compile Include="Database\SqlUtils.cs" />
     <Compile Include="Database\Stats\OfflineStat.cs" />
     <Compile Include="Database\Stats\OnlineStat.cs" />
     <Compile Include="Database\Stats\TopStat.cs" />
@@ -605,8 +606,10 @@
     <Compile Include="Modules\Relay\Discord\DiscordPlugin.cs" />
     <Compile Include="Modules\Relay\Discord\DiscordUtils.cs" />
     <Compile Include="Modules\Relay\Discord\DiscordWebsocket.cs" />
+    <Compile Include="Modules\Relay\IRC\IRCCmds.cs" />
     <Compile Include="Modules\Relay\IRC\IRCNickList.cs" />
     <Compile Include="Modules\Relay\IRC\IRCPlugin.cs" />
+    <Compile Include="Modules\Relay\IRC\IRCUtils.cs" />
     <Compile Include="Modules\Relay\RelayBot.cs" />
     <Compile Include="Modules\Relay\RelayBotCmd.cs" />
     <Compile Include="Modules\Relay\RelayBotEvents.cs" />
@@ -711,8 +714,6 @@
     <Compile Include="util\Threading\VolatileArray.cs" />
     <Compile Include="util\UIHelpers.cs" />
     <Compile Include="util\Utils.cs" />
-    <Compile Include="sharkbite.thresher\Connection.cs" />
-    <Compile Include="sharkbite.thresher\Utils.cs" />
     <Compile Include="util\ExtrasCollection.cs" />
     <Compile Include="properties\AssemblyInfo.cs" />
     <Compile Include="Database\PlayerDB.cs" />
