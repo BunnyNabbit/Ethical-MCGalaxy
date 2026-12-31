@@ -236,11 +236,8 @@ namespace MCGalaxy
             Group group = PlayerInfo.GetGroup(name);
             if (group.Permission <= plRank) return true;
             
-            if (!whitelist) {
-                p.Message("&WYou cannot blacklist players of a higher rank.");
-                return false;
-            } else if (Check(name, group.Permission) == AccessResult.Blacklisted) {
-                p.Message("{0} &Sis disallowed from {1} {2}&S.",
+            if (Check(name, group.Permission) == AccessResult.Blacklisted) {
+                p.Message("{0} &Sis denylisted from {1} {2}&S.",
                           p.FormatNick(name), ActionIng, ColoredName);
                 return false;
             }
